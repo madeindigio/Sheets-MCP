@@ -14,8 +14,10 @@
 //! **Therefore**: updating any cell preserves ALL formulas and ALL formatting
 //! in the entire workbook. This is by design, not by accident.
 
+use std::collections::HashSet;
 use std::path::Path;
 
+use crate::drawing_texts::{read_drawing_texts, restore_drawing_texts};
 use crate::error::SheetsError;
 use crate::file_source::FileSource;
 use crate::types::{is_legacy_xls, CellCoordinate, UpdateResult};
@@ -75,6 +77,7 @@ pub async fn update_cell(
         let sheet = workbook
             .get_sheet_by_name_mut(sheet_name)
             .ok_or_else(|| SheetsError::sheet_not_found(sheet_name, &sheet_names))?;
+        let columns = column_numbers(sheet);
         prepare_formulas(sheet);
 
         // Get mutable cell and set value.
@@ -82,7 +85,8 @@ pub async fn update_cell(
         set_cell_value(cell, value, value_type)?;
 
         // Write back.
-        write_umya(&workbook, xlsx_out)
+        keep_columns(sheet, &columns);
+        write_umya(&workbook, xlsx_in, xlsx_out)
     })
     .await?;
 
@@ -208,6 +212,7 @@ pub async fn update_cells(
         let sheet = workbook
             .get_sheet_by_name_mut(sheet_name)
             .ok_or_else(|| SheetsError::sheet_not_found(sheet_name, &sheet_names))?;
+        let columns = column_numbers(sheet);
         prepare_formulas(sheet);
 
         for (r, row_data) in data.iter().enumerate() {
@@ -225,7 +230,8 @@ pub async fn update_cells(
         }
 
         // Write back.
-        write_umya(&workbook, xlsx_out)
+        keep_columns(sheet, &columns);
+        write_umya(&workbook, xlsx_in, xlsx_out)
     })
     .await?;
 
@@ -490,6 +496,26 @@ pub(crate) fn prepare_formulas(sheet: &mut umya_spreadsheet::Worksheet) -> u32 {
     formulas.len() as u32
 }
 
+/// The columns that declare their own width or format (`<col>`).
+pub(crate) fn column_numbers(sheet: &umya_spreadsheet::Worksheet) -> HashSet<u32> {
+    sheet
+        .get_column_dimensions()
+        .iter()
+        .map(|column| *column.get_col_num())
+        .collect()
+}
+
+/// Drops the column definitions that were not there before the edit.
+///
+/// `get_cell_mut` gives the cell's column an explicit width of 8.38, so every
+/// column with a written cell or a formula would lose the sheet's default
+/// width.
+pub(crate) fn keep_columns(sheet: &mut umya_spreadsheet::Worksheet, columns: &HashSet<u32>) {
+    sheet
+        .get_column_dimensions_mut()
+        .retain(|column| columns.contains(column.get_col_num()));
+}
+
 /// Read an `.xlsx` file using umya-spreadsheet for writing.
 ///
 /// Returns the full spreadsheet DOM. The caller modifies cells
@@ -503,19 +529,39 @@ pub(crate) fn read_umya_writable(
 
 /// Write the workbook back to disk using umya-spreadsheet.
 ///
-/// Ensures the parent directory exists before writing.
+/// `source` is the file the workbook was read from: the spaces of its text
+/// boxes are put back, because umya-spreadsheet trims them. It may be the same
+/// file as `path`. Ensures the parent directory exists before writing.
 pub(crate) fn write_umya(
     workbook: &umya_spreadsheet::Spreadsheet,
+    source: &Path,
     path: &Path,
 ) -> Result<(), SheetsError> {
     // Ensure parent directory exists.
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    umya_spreadsheet::writer::xlsx::write(workbook, path)
-        .map_err(|e| SheetsError::Spreadsheet(e.to_string()))
+    let drawing_texts = read_drawing_texts(source);
+    let mut written = Vec::new();
+    umya_spreadsheet::writer::xlsx::write_writer(workbook, &mut written)
+        .map_err(|e| SheetsError::Spreadsheet(e.to_string()))?;
+    replace_file(path, &restore_drawing_texts(written, &drawing_texts))
 }
 
+/// Writes next to `path` and renames, so that a failed write never leaves the
+/// caller's only copy of the workbook half written.
+fn replace_file(path: &Path, content: &[u8]) -> Result<(), SheetsError> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let temporary = path.with_file_name(name);
+    let result =
+        std::fs::write(&temporary, content).and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        // Best effort: the write error is the one to report.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    Ok(result?)
+}
 
 /// Set a cell value based on the declared type.
 ///
